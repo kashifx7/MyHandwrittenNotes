@@ -1,0 +1,135 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="color-scheme" content="light dark">
+    <meta name="viewport"
+          content="width=device-width, initial-scale=1.0,
+                   maximum-scale=1.0, user-scalable=no">
+
+    <title>Handwriting Notebook</title>
+
+    <link rel="stylesheet" href="style.css">
+</head>
+
+<body>
+
+    <main class="app">
+
+        <header class="header">
+            <h2>My Notebook</h2>
+            <div class="header-actions">
+                <button id="themeBtn"
+                        class="theme-btn"
+                        type="button"
+                        aria-label="Switch to dark theme"
+                        aria-pressed="false"
+                        title="Switch to dark theme">
+                    <span class="theme-icon theme-icon-light" aria-hidden="true">☾</span>
+                    <span class="theme-icon theme-icon-dark" aria-hidden="true">☀</span>
+                </button>
+                <span id="saveStatus">Loading...</span>
+            </div>
+        </header>
+
+        <section class="toolbar">
+
+            <div class="tool-group">
+
+                <button id="undoBtn" title="Undo" disabled>
+                    ↶
+                </button>
+
+                <button id="redoBtn" title="Redo" disabled>
+                    ↷
+                </button>
+
+            </div>
+
+            <div class="tool-group colors">
+
+                <button class="color-btn selected"
+                        data-color="#171717"
+                        style="--pen-color:#171717"
+                        title="Black"></button>
+
+                <button class="color-btn"
+                        data-color="#2563EB"
+                        style="--pen-color:#2563EB"
+                        title="Blue"></button>
+
+                <button class="color-btn"
+                        data-color="#DC2626"
+                        style="--pen-color:#DC2626"
+                        title="Red"></button>
+
+                <button class="color-btn"
+                        data-color="#16A34A"
+                        style="--pen-color:#16A34A"
+                        title="Green"></button>
+
+                <button class="color-btn"
+                        data-color="#9333EA"
+                        style="--pen-color:#9333EA"
+                        title="Purple"></button>
+
+                <button class="color-btn"
+                        data-color="#F8FAFC"
+                        style="--pen-color:#F8FAFC"
+                        title="White"></button>
+
+            </div>
+
+            <div class="tool-group width-control">
+                <label for="pencilWidth">Pencil</label>
+                <input id="pencilWidth"
+                       type="range"
+                       min="1"
+                       max="12"
+                       step="1"
+                       value="3"
+                       aria-label="Pencil width">
+                <output id="pencilWidthValue"
+                        for="pencilWidth">3 px</output>
+            </div>
+
+            <div class="tool-group">
+
+                <button id="eraserBtn" title="Eraser">
+                    Eraser
+                </button>
+
+            </div>
+
+        </section>
+
+        <section class="paper-container">
+
+            <canvas id="writingCanvas"></canvas>
+
+        </section>
+
+        <footer class="footer">
+
+            <button id="previousPageBtn">Previous</button>
+
+            <span id="pageInfo">Page 1</span>
+
+            <button id="nextPageBtn">Next</button>
+
+            <button id="addPageBtn">+ New Page</button>
+
+        </footer>
+
+        <p class="hint">
+            Use your stylus or mouse to write.
+            Finger input is ignored.
+        </p>
+
+    </main>
+
+    <script src="script.js"></script>
+
+</body>
+</html>

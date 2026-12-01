@@ -1,0 +1,1083 @@
+
+const canvas = document.getElementById("writingCanvas");
+const ctx = canvas.getContext("2d");
+
+const saveStatus = document.getElementById("saveStatus");
+
+const undoBtn = document.getElementById("undoBtn");
+const redoBtn = document.getElementById("redoBtn");
+const eraserBtn = document.getElementById("eraserBtn");
+
+const previousPageBtn =
+    document.getElementById("previousPageBtn");
+
+const nextPageBtn =
+    document.getElementById("nextPageBtn");
+
+const addPageBtn =
+    document.getElementById("addPageBtn");
+
+const pageInfo =
+    document.getElementById("pageInfo");
+
+const DB_NAME = "HandwritingNotebook";
+const STORE_NAME = "pages";
+
+const PAGE_WIDTH = 1000;
+const PAGE_HEIGHT = 1414;
+
+let db;
+
+let pages = [];
+let currentIndex = 0;
+
+let strokes = [];
+let redoStack = [];
+let undoStack = [];
+
+let activeStroke = null;
+let eraserGestureActive = false;
+let erasedInGesture = [];
+
+let selectedColor = "#171717";
+let currentTool = "pen";
+let pencilWidth = 3;
+
+let saveTimer = null;
+
+const themeMeta = document.querySelector('meta[name="color-scheme"]');
+const themeBtn = document.getElementById("themeBtn");
+const pencilWidthInput = document.getElementById("pencilWidth");
+const pencilWidthValue = document.getElementById("pencilWidthValue");
+
+
+// =====================================
+// THEME
+// =====================================
+
+function getInitialTheme() {
+
+    try {
+
+        const savedTheme = localStorage.getItem("handwriting-theme");
+
+        if (savedTheme === "light" || savedTheme === "dark") {
+            return savedTheme;
+        }
+
+    } catch (error) {
+        console.warn("Unable to read theme preference.", error);
+    }
+
+    return window.matchMedia("(prefers-color-scheme: dark)").matches
+        ? "dark"
+        : "light";
+
+}
+
+function applyTheme(theme, persist = true) {
+
+    const isDark = theme === "dark";
+
+    document.documentElement.dataset.theme = theme;
+    themeMeta.content = theme;
+    themeBtn.setAttribute("aria-pressed", String(isDark));
+    themeBtn.setAttribute(
+        "aria-label",
+        isDark ? "Switch to light theme" : "Switch to dark theme"
+    );
+    themeBtn.title =
+        isDark ? "Switch to light theme" : "Switch to dark theme";
+
+    if (isDark && selectedColor === "#171717") {
+        setSelectedColor("#F8FAFC");
+    } else if (!isDark && selectedColor === "#F8FAFC") {
+        setSelectedColor("#171717");
+    }
+
+    if (persist) {
+
+        try {
+            localStorage.setItem("handwriting-theme", theme);
+        } catch (error) {
+            console.warn("Unable to save theme preference.", error);
+        }
+
+    }
+
+}
+
+themeBtn.addEventListener("click", () => {
+
+    const nextTheme =
+        document.documentElement.dataset.theme === "dark"
+            ? "light"
+            : "dark";
+
+    applyTheme(nextTheme);
+
+});
+
+applyTheme(getInitialTheme(), false);
+
+function setSelectedColor(color) {
+
+    selectedColor = color;
+
+    currentTool = "pen";
+
+    document.querySelectorAll(".color-btn").forEach(button => {
+        button.classList.toggle(
+            "selected",
+            button.dataset.color === color
+        );
+    });
+
+    eraserBtn.classList.remove("active");
+
+}
+
+try {
+    const savedWidth = Number(
+        localStorage.getItem("handwriting-pencil-width")
+    );
+
+    if (savedWidth >= 1 && savedWidth <= 12) {
+        pencilWidth = savedWidth;
+    }
+} catch (error) {
+    console.warn("Unable to read pencil width.", error);
+}
+
+pencilWidthInput.value = String(pencilWidth);
+pencilWidthValue.textContent = `${pencilWidth} px`;
+pencilWidthInput.setAttribute(
+    "aria-valuetext",
+    `${pencilWidth} pixels`
+);
+
+pencilWidthInput.addEventListener("input", () => {
+
+    pencilWidth = Number(pencilWidthInput.value);
+
+    pencilWidthValue.textContent = `${pencilWidth} px`;
+    pencilWidthInput.setAttribute(
+        "aria-valuetext",
+        `${pencilWidth} pixels`
+    );
+
+    try {
+        localStorage.setItem(
+            "handwriting-pencil-width",
+            String(pencilWidth)
+        );
+    } catch (error) {
+        console.warn("Unable to save pencil width.", error);
+    }
+
+});
+
+
+// =====================================
+// 1. OPEN INDEXEDDB
+// =====================================
+
+function openDatabase() {
+
+    return new Promise((resolve, reject) => {
+
+        const request = indexedDB.open(DB_NAME, 1);
+
+        request.onupgradeneeded = (event) => {
+
+            const database = event.target.result;
+
+            if (!database.objectStoreNames.contains(STORE_NAME)) {
+
+                database.createObjectStore(STORE_NAME, {
+                    keyPath: "id"
+                });
+
+            }
+
+        };
+
+        request.onsuccess = () => {
+            resolve(request.result);
+        };
+
+        request.onerror = () => {
+            reject(request.error);
+        };
+
+    });
+
+}
+
+
+// =====================================
+// 2. SAVE PAGE TO INDEXEDDB
+// =====================================
+
+function savePageToDB(page) {
+
+    return new Promise((resolve, reject) => {
+
+        const transaction = db.transaction(
+            STORE_NAME,
+            "readwrite"
+        );
+
+        const store = transaction.objectStore(STORE_NAME);
+
+        store.put(page);
+
+        transaction.oncomplete = () => resolve();
+
+        transaction.onerror = () => reject(transaction.error);
+
+        transaction.onabort = () => reject(transaction.error);
+
+    });
+
+}
+
+
+// =====================================
+// 3. LOAD ALL PAGES
+// =====================================
+
+function loadAllPages() {
+
+    return new Promise((resolve, reject) => {
+
+        const transaction = db.transaction(
+            STORE_NAME,
+            "readonly"
+        );
+
+        const store = transaction.objectStore(STORE_NAME);
+
+        const request = store.getAll();
+
+        request.onsuccess = () => resolve(request.result);
+
+        request.onerror = () => reject(request.error);
+
+    });
+
+}
+
+
+// =====================================
+// 4. CREATE A NEW PAGE
+// =====================================
+
+function createPage() {
+
+    const nextNumber = pages.length
+        ? Math.max(...pages.map(page => page.pageNumber)) + 1
+        : 1;
+
+    return {
+        id: crypto.randomUUID(),
+        pageNumber: nextNumber,
+        strokes: [],
+        updatedAt: new Date().toISOString()
+    };
+
+}
+
+
+// =====================================
+// 5. INITIALIZE APPLICATION
+// =====================================
+
+async function initialize() {
+
+    try {
+
+        saveStatus.textContent = "Loading...";
+
+        db = await openDatabase();
+
+        pages = await loadAllPages();
+
+        pages.sort((a, b) => a.pageNumber - b.pageNumber);
+
+        if (pages.length === 0) {
+
+            const firstPage = createPage();
+
+            await savePageToDB(firstPage);
+
+            pages.push(firstPage);
+
+        }
+
+        currentIndex = 0;
+
+        openCurrentPage();
+
+        saveStatus.textContent = "Saved locally";
+
+    } catch (error) {
+
+        console.error(error);
+
+        saveStatus.textContent = "Storage error";
+
+        alert("Unable to initialize local storage.");
+
+    }
+
+}
+
+
+// =====================================
+// 6. OPEN CURRENT PAGE
+// =====================================
+
+function openCurrentPage() {
+
+    const page = pages[currentIndex];
+
+    strokes = page.strokes || [];
+
+    redoStack = [];
+    undoStack = [];
+
+    activeStroke = null;
+
+    updatePageInfo();
+
+    updateButtons();
+
+    resizeCanvas();
+
+    redrawCanvas();
+
+}
+
+
+// =====================================
+// 7. UPDATE PAGE INFORMATION
+// =====================================
+
+function updatePageInfo() {
+
+    pageInfo.textContent =
+        `Page ${currentIndex + 1} of ${pages.length}`;
+
+    previousPageBtn.disabled = currentIndex === 0;
+
+    nextPageBtn.disabled = currentIndex === pages.length - 1;
+
+}
+
+
+// =====================================
+// 8. RESIZE CANVAS
+// =====================================
+
+function resizeCanvas() {
+
+    const rect = canvas.getBoundingClientRect();
+
+    if (!rect.width || !rect.height) return;
+
+    const dpr = Math.min(window.devicePixelRatio || 1, 3);
+
+    canvas.width = Math.round(rect.width * dpr);
+
+    canvas.height = Math.round(rect.height * dpr);
+
+    ctx.setTransform(
+        canvas.width / PAGE_WIDTH,
+        0,
+        0,
+        canvas.height / PAGE_HEIGHT,
+        0,
+        0
+    );
+
+    redrawCanvas();
+
+}
+
+
+// =====================================
+// 9. DRAW ONE STROKE
+// =====================================
+
+function drawStroke(stroke) {
+
+    const points = stroke.points;
+
+    if (!points || points.length === 0) return;
+
+    ctx.save();
+
+    ctx.globalCompositeOperation =
+        stroke.tool === "erase"
+            ? "destination-out"
+            : "source-over";
+
+    ctx.strokeStyle = stroke.color;
+
+    ctx.fillStyle = stroke.color;
+
+    ctx.lineCap = "round";
+
+    ctx.lineJoin = "round";
+
+    const getWidth = (pressure) => {
+
+        if (stroke.tool === "erase") {
+            return 24;
+        }
+
+        const width = stroke.width || pencilWidth;
+
+        return width * (0.65 + pressure * 0.7);
+
+    };
+
+    if (points.length === 1) {
+
+        const point = points[0];
+
+        ctx.beginPath();
+
+        ctx.arc(
+            point.x,
+            point.y,
+            getWidth(point.p) / 2,
+            0,
+            Math.PI * 2
+        );
+
+        ctx.fill();
+
+    } else {
+
+        for (let i = 1; i < points.length; i++) {
+
+            const previous = points[i - 1];
+            const current = points[i];
+
+            ctx.beginPath();
+
+            ctx.lineWidth = getWidth(
+                (previous.p + current.p) / 2
+            );
+
+            ctx.moveTo(previous.x, previous.y);
+
+            ctx.lineTo(current.x, current.y);
+
+            ctx.stroke();
+
+        }
+
+    }
+
+    ctx.restore();
+
+}
+
+
+// =====================================
+// 10. REDRAW ENTIRE CANVAS
+// =====================================
+
+function redrawCanvas() {
+
+    ctx.clearRect(
+        0,
+        0,
+        PAGE_WIDTH,
+        PAGE_HEIGHT
+    );
+
+    strokes.forEach(drawStroke);
+
+    if (activeStroke) {
+
+        drawStroke(activeStroke);
+
+    }
+
+}
+
+
+// =====================================
+// 11. GET POINTER COORDINATES
+// =====================================
+
+function getPoint(event) {
+
+    const rect = canvas.getBoundingClientRect();
+
+    return {
+
+        x: (event.clientX - rect.left)
+            * PAGE_WIDTH / rect.width,
+
+        y: (event.clientY - rect.top)
+            * PAGE_HEIGHT / rect.height,
+
+        p: event.pointerType === "pen"
+            ? (event.pressure > 0 ? event.pressure : 0.5)
+            : 0.5
+
+    };
+
+}
+
+
+// =====================================
+// STROKE-WISE ERASING
+// =====================================
+
+function distanceToSegment(point, start, end) {
+
+    const dx = end.x - start.x;
+    const dy = end.y - start.y;
+
+    if (dx === 0 && dy === 0) {
+        return Math.hypot(point.x - start.x, point.y - start.y);
+    }
+
+    const lengthSquared = dx * dx + dy * dy;
+
+    let t =
+        ((point.x - start.x) * dx +
+         (point.y - start.y) * dy) /
+        lengthSquared;
+
+    t = Math.max(0, Math.min(1, t));
+
+    const nearestX = start.x + t * dx;
+    const nearestY = start.y + t * dy;
+
+    return Math.hypot(point.x - nearestX, point.y - nearestY);
+
+}
+
+function strokeContainsPoint(stroke, point) {
+
+    if (stroke.tool === "erase" ||
+        !stroke.points ||
+        stroke.points.length === 0) return false;
+
+    if (stroke.points.length === 1) {
+        return distanceToSegment(
+            point,
+            stroke.points[0],
+            stroke.points[0]
+        ) <= 24;
+    }
+
+    for (let i = 1; i < stroke.points.length; i++) {
+
+        if (distanceToSegment(
+            point,
+            stroke.points[i - 1],
+            stroke.points[i]
+        ) <= 24) {
+            return true;
+        }
+
+    }
+
+    return false;
+
+}
+
+function eraseStrokesAtPoint(point) {
+
+    const removed = [];
+
+    strokes.forEach((stroke, index) => {
+
+        if (strokeContainsPoint(stroke, point)) {
+
+            removed.push({
+                stroke,
+                index
+            });
+
+        }
+
+    });
+
+    removed.forEach(entry => {
+
+        const alreadyRemoved = erasedInGesture.some(
+            erased => erased.stroke === entry.stroke
+        );
+
+        if (!alreadyRemoved) {
+            erasedInGesture.push(entry);
+        }
+
+    });
+
+    if (removed.length === 0) return;
+
+    const removedStrokes = new Set(
+        removed.map(entry => entry.stroke)
+    );
+
+    strokes = strokes.filter(
+        stroke => !removedStrokes.has(stroke)
+    );
+
+}
+
+
+// =====================================
+// 12. START WRITING
+// =====================================
+
+canvas.addEventListener("pointerdown", (event) => {
+
+    // Ignore finger input.
+    // Allow stylus and mouse.
+
+    if (event.pointerType === "touch") return;
+
+    if (event.pointerType !== "pen" &&
+        event.pointerType !== "mouse") return;
+
+    event.preventDefault();
+
+    canvas.setPointerCapture(event.pointerId);
+
+    if (currentTool === "erase") {
+
+        eraserGestureActive = true;
+
+        erasedInGesture = [];
+
+        eraseStrokesAtPoint(getPoint(event));
+
+    } else {
+
+        activeStroke = {
+
+            tool: "pen",
+
+            color: selectedColor,
+
+            width: pencilWidth,
+
+            points: [getPoint(event)]
+
+        };
+
+    }
+
+    redrawCanvas();
+
+});
+
+
+// =====================================
+// 13. CONTINUE WRITING
+// =====================================
+
+canvas.addEventListener("pointermove", (event) => {
+
+    if (!canvas.hasPointerCapture(event.pointerId)) return;
+
+    event.preventDefault();
+
+    if (currentTool === "erase") {
+
+        if (!eraserGestureActive) return;
+
+        eraseStrokesAtPoint(getPoint(event));
+
+        redrawCanvas();
+
+        return;
+
+    }
+
+    if (!activeStroke) return;
+
+    const events = event.getCoalescedEvents
+        ? event.getCoalescedEvents()
+        : [event];
+
+    events.forEach(pointerEvent => {
+
+        activeStroke.points.push(getPoint(pointerEvent));
+
+    });
+
+    redrawCanvas();
+
+});
+
+
+// =====================================
+// 14. FINISH WRITING
+// =====================================
+
+function finishStroke(event) {
+
+    if (currentTool === "erase") {
+
+        if (!eraserGestureActive) return;
+
+        if (erasedInGesture.length > 0) {
+
+            undoStack.push({
+                type: "erase",
+                entries: erasedInGesture
+            });
+
+            redoStack = [];
+
+            scheduleSave();
+
+        }
+
+        eraserGestureActive = false;
+
+        erasedInGesture = [];
+
+        redrawCanvas();
+
+        updateButtons();
+
+        return;
+
+    }
+
+    if (!activeStroke) return;
+
+    activeStroke.points.push(getPoint(event));
+
+    strokes.push(activeStroke);
+
+    undoStack.push({
+        type: "add",
+        entries: [{
+            stroke: activeStroke,
+            index: strokes.length - 1
+        }]
+    });
+
+    activeStroke = null;
+
+    redoStack = [];
+
+    redrawCanvas();
+
+    updateButtons();
+
+    scheduleSave();
+
+}
+
+canvas.addEventListener("pointerup", finishStroke);
+
+canvas.addEventListener("pointercancel", finishStroke);
+
+
+// =====================================
+// 15. PEN COLOUR SELECTION
+// =====================================
+
+document.querySelectorAll(".color-btn").forEach(button => {
+
+    button.addEventListener("click", () => {
+
+        setSelectedColor(button.dataset.color);
+
+    });
+
+});
+
+
+// =====================================
+// 16. ERASER
+// =====================================
+
+eraserBtn.addEventListener("click", () => {
+
+    currentTool = "erase";
+
+    document.querySelectorAll(".color-btn")
+        .forEach(btn => btn.classList.remove("selected"));
+
+    eraserBtn.classList.add("active");
+
+});
+
+
+// =====================================
+// 17. UNDO
+// =====================================
+
+undoBtn.addEventListener("click", () => {
+
+    if (!undoStack.length) return;
+
+    const action = undoStack.pop();
+
+    if (action.type === "add") {
+
+        action.entries.forEach(entry => {
+
+            const index = strokes.indexOf(entry.stroke);
+
+            if (index !== -1) {
+                strokes.splice(index, 1);
+            }
+
+        });
+
+    } else {
+
+        action.entries
+            .slice()
+            .sort((a, b) => a.index - b.index)
+            .forEach(entry => {
+
+                if (!strokes.includes(entry.stroke)) {
+                    strokes.splice(
+                        Math.min(entry.index, strokes.length),
+                        0,
+                        entry.stroke
+                    );
+                }
+
+            });
+
+    }
+
+    redoStack.push(action);
+
+    redrawCanvas();
+
+    updateButtons();
+
+    scheduleSave();
+
+});
+
+
+// =====================================
+// 18. REDO
+// =====================================
+
+redoBtn.addEventListener("click", () => {
+
+    if (!redoStack.length) return;
+
+    const action = redoStack.pop();
+
+    if (action.type === "add") {
+
+        action.entries
+            .slice()
+            .sort((a, b) => a.index - b.index)
+            .forEach(entry => {
+
+                if (!strokes.includes(entry.stroke)) {
+                    strokes.splice(
+                        Math.min(entry.index, strokes.length),
+                        0,
+                        entry.stroke
+                    );
+                }
+
+            });
+
+        undoStack.push(action);
+
+    } else {
+
+        const removedStrokes = new Set(
+            action.entries.map(entry => entry.stroke)
+        );
+
+        strokes = strokes.filter(
+            stroke => !removedStrokes.has(stroke)
+        );
+
+        undoStack.push(action);
+
+    }
+
+    redrawCanvas();
+
+    updateButtons();
+
+    scheduleSave();
+
+});
+
+
+// =====================================
+// 19. UPDATE BUTTONS
+// =====================================
+
+function updateButtons() {
+
+    undoBtn.disabled = undoStack.length === 0;
+
+    redoBtn.disabled = redoStack.length === 0;
+
+}
+
+
+// =====================================
+// 20. AUTOMATIC LOCAL SAVING
+// =====================================
+
+function scheduleSave() {
+
+    saveStatus.textContent = "Saving...";
+
+    clearTimeout(saveTimer);
+
+    saveTimer = setTimeout(saveCurrentPage, 250);
+
+}
+
+
+async function saveCurrentPage() {
+
+    if (!db || !pages[currentIndex]) return;
+
+    clearTimeout(saveTimer);
+
+    const page = pages[currentIndex];
+
+    page.strokes = strokes;
+
+    page.updatedAt = new Date().toISOString();
+
+    try {
+
+        await savePageToDB(page);
+
+        saveStatus.textContent = "Saved locally";
+
+    } catch (error) {
+
+        console.error(error);
+
+        saveStatus.textContent = "Save error";
+
+    }
+
+}
+
+
+// =====================================
+// 21. ADD NEW PAGE
+// =====================================
+
+addPageBtn.addEventListener("click", async () => {
+
+    await saveCurrentPage();
+
+    const page = createPage();
+
+    try {
+
+        await savePageToDB(page);
+
+        pages.push(page);
+
+        currentIndex = pages.length - 1;
+
+        openCurrentPage();
+
+        saveStatus.textContent = "Saved locally";
+
+    } catch (error) {
+
+        console.error(error);
+
+        saveStatus.textContent = "Save error";
+
+    }
+
+});
+
+
+// =====================================
+// 22. PREVIOUS PAGE
+// =====================================
+
+previousPageBtn.addEventListener("click", async () => {
+
+    if (currentIndex <= 0) return;
+
+    await saveCurrentPage();
+
+    currentIndex--;
+
+    openCurrentPage();
+
+});
+
+
+// =====================================
+// 23. NEXT PAGE
+// =====================================
+
+nextPageBtn.addEventListener("click", async () => {
+
+    if (currentIndex >= pages.length - 1) return;
+
+    await saveCurrentPage();
+
+    currentIndex++;
+
+    openCurrentPage();
+
+});
+
+
+// =====================================
+// 24. SAVE WHEN PAGE BECOMES HIDDEN
+// =====================================
+
+document.addEventListener("visibilitychange", () => {
+
+    if (document.hidden) {
+
+        saveCurrentPage();
+
+    }
+
+});
+
+window.addEventListener("pagehide", () => {
+
+    saveCurrentPage();
+
+});
+
+
+// =====================================
+// 25. HANDLE SCREEN RESIZING
+// =====================================
+
+window.addEventListener("resize", resizeCanvas);
+
+
+// =====================================
+// 26. START APPLICATION
+// =====================================
+
+initialize();
