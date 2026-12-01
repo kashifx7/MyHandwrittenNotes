@@ -89,10 +89,12 @@ function trackPenActivity(event) {
 document.addEventListener("pointerdown", event => {
 
     const control = getInteractiveControl(event.target);
+    const isEraserTouch = control === eraserBtn;
 
     if (event.pointerType !== "touch" ||
         !control ||
-        performance.now() - lastPenActivityAt >= PEN_TOUCH_GUARD_MS) {
+        (!isEraserTouch &&
+         performance.now() - lastPenActivityAt >= PEN_TOUCH_GUARD_MS)) {
         return;
     }
 
@@ -113,7 +115,8 @@ document.addEventListener("click", event => {
     const control = getInteractiveControl(event.target);
     const isRecentTouchClick =
         event.pointerType === "touch" &&
-        performance.now() - lastPenActivityAt < PEN_TOUCH_GUARD_MS;
+        (control === eraserBtn ||
+         performance.now() - lastPenActivityAt < PEN_TOUCH_GUARD_MS);
     const isFallbackTouchClick =
         !event.pointerType &&
         event.detail > 0 &&
@@ -244,6 +247,7 @@ function setSelectedColor(color) {
     });
 
     eraserBtn.classList.remove("active");
+    eraserBtn.setAttribute("aria-pressed", "false");
 
 }
 
@@ -1046,6 +1050,25 @@ eraserBtn.addEventListener("click", () => {
         .forEach(btn => btn.classList.remove("selected"));
 
     eraserBtn.classList.add("active");
+    eraserBtn.setAttribute("aria-pressed", "true");
+
+});
+
+document.addEventListener("keydown", event => {
+
+    if (event.code !== "KeyE" ||
+        event.altKey ||
+        event.ctrlKey ||
+        event.metaKey ||
+        event.target instanceof HTMLInputElement ||
+        event.target instanceof HTMLTextAreaElement ||
+        event.target?.isContentEditable) return;
+
+    if (currentTool === "erase") {
+        setSelectedColor(selectedColor);
+    } else {
+        eraserBtn.click();
+    }
 
 });
 
