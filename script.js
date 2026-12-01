@@ -54,6 +54,80 @@ const pencilWidthValue = document.getElementById("pencilWidthValue");
 
 let activePointerId = null;
 let activeGestureTool = null;
+let renderedPointCount = 0;
+let strokeRenderFrame = null;
+let lastPenActivityAt = Number.NEGATIVE_INFINITY;
+let blockedTouchControl = null;
+let blockedTouchTimer = null;
+
+const PEN_TOUCH_GUARD_MS = 1600;
+const CONTROL_SELECTOR =
+    ".toolbar button, .toolbar input, .header-actions button, .footer button";
+
+function getInteractiveControl(target) {
+    return target instanceof Element
+        ? target.closest(CONTROL_SELECTOR)
+        : null;
+}
+
+function trackPenActivity(event) {
+    if (event.pointerType === "pen") {
+        lastPenActivityAt = performance.now();
+    }
+}
+
+[
+    "pointerover",
+    "pointerdown",
+    "pointermove",
+    "pointerup",
+    "pointercancel"
+].forEach(eventName => {
+    document.addEventListener(eventName, trackPenActivity, true);
+});
+
+document.addEventListener("pointerdown", event => {
+
+    const control = getInteractiveControl(event.target);
+
+    if (event.pointerType !== "touch" ||
+        !control ||
+        performance.now() - lastPenActivityAt >= PEN_TOUCH_GUARD_MS) {
+        return;
+    }
+
+    blockedTouchControl = control;
+    clearTimeout(blockedTouchTimer);
+    blockedTouchTimer = setTimeout(() => {
+        blockedTouchControl = null;
+        blockedTouchTimer = null;
+    }, PEN_TOUCH_GUARD_MS);
+
+    event.preventDefault();
+    event.stopImmediatePropagation();
+
+}, true);
+
+document.addEventListener("click", event => {
+
+    const control = getInteractiveControl(event.target);
+    const isRecentTouchClick =
+        event.pointerType === "touch" &&
+        performance.now() - lastPenActivityAt < PEN_TOUCH_GUARD_MS;
+    const isFallbackTouchClick =
+        !event.pointerType &&
+        event.detail > 0 &&
+        control === blockedTouchControl;
+
+    if (!control || (!isRecentTouchClick && !isFallbackTouchClick)) return;
+
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    clearTimeout(blockedTouchTimer);
+    blockedTouchControl = null;
+    blockedTouchTimer = null;
+
+}, true);
 
 
 // =====================================
@@ -448,6 +522,12 @@ function resizeCanvas() {
 
 function drawStroke(stroke) {
 
+    drawStrokeSegments(stroke, 0);
+
+}
+
+function drawStrokeSegments(stroke, firstPointIndex) {
+
     const points = stroke.points;
 
     if (!points || points.length === 0) return;
@@ -479,7 +559,7 @@ function drawStroke(stroke) {
 
     };
 
-    if (points.length === 1) {
+    if (points.length === 1 && firstPointIndex === 0) {
 
         const point = points[0];
 
@@ -495,30 +575,64 @@ function drawStroke(stroke) {
 
         ctx.fill();
 
-    } else {
+    }
 
-        for (let i = 1; i < points.length; i++) {
+    for (let i = Math.max(1, firstPointIndex);
+         i < points.length;
+         i++) {
 
-            const previous = points[i - 1];
-            const current = points[i];
+        const previous = points[i - 1];
+        const current = points[i];
 
-            ctx.beginPath();
+        ctx.beginPath();
 
-            ctx.lineWidth = getWidth(
-                (previous.p + current.p) / 2
-            );
+        ctx.lineWidth = getWidth(
+            (previous.p + current.p) / 2
+        );
 
-            ctx.moveTo(previous.x, previous.y);
+        ctx.moveTo(previous.x, previous.y);
 
-            ctx.lineTo(current.x, current.y);
+        ctx.lineTo(current.x, current.y);
 
-            ctx.stroke();
-
-        }
+        ctx.stroke();
 
     }
 
     ctx.restore();
+
+}
+
+function scheduleStrokeRender() {
+
+    if (strokeRenderFrame !== null) return;
+
+    strokeRenderFrame = requestAnimationFrame(() => {
+
+        strokeRenderFrame = null;
+
+        if (!activeStroke ||
+            renderedPointCount >= activeStroke.points.length) return;
+
+        drawStrokeSegments(activeStroke, renderedPointCount);
+
+        renderedPointCount = activeStroke.points.length;
+
+    });
+
+}
+
+function flushStrokeRender() {
+
+    if (strokeRenderFrame !== null) {
+        cancelAnimationFrame(strokeRenderFrame);
+        strokeRenderFrame = null;
+    }
+
+    if (activeStroke &&
+        renderedPointCount < activeStroke.points.length) {
+        drawStrokeSegments(activeStroke, renderedPointCount);
+        renderedPointCount = activeStroke.points.length;
+    }
 
 }
 
@@ -528,6 +642,11 @@ function drawStroke(stroke) {
 // =====================================
 
 function redrawCanvas() {
+
+    if (strokeRenderFrame !== null) {
+        cancelAnimationFrame(strokeRenderFrame);
+        strokeRenderFrame = null;
+    }
 
     ctx.clearRect(
         0,
@@ -541,6 +660,9 @@ function redrawCanvas() {
     if (activeStroke) {
 
         drawStroke(activeStroke);
+        renderedPointCount = activeStroke.points.length;
+    } else {
+        renderedPointCount = 0;
 
     }
 
@@ -551,9 +673,7 @@ function redrawCanvas() {
 // 11. GET POINTER COORDINATES
 // =====================================
 
-function getPoint(event) {
-
-    const rect = canvas.getBoundingClientRect();
+function getPoint(event, rect = canvas.getBoundingClientRect()) {
 
     return {
 
@@ -568,6 +688,40 @@ function getPoint(event) {
             : 0.5
 
     };
+
+}
+
+function appendPointerSamples(event) {
+
+    if (!activeStroke) return;
+
+    const coalescedEvents = event.getCoalescedEvents
+        ? event.getCoalescedEvents()
+        : [];
+    const samples = coalescedEvents.length
+        ? [...coalescedEvents, event]
+        : [event];
+    const rect = canvas.getBoundingClientRect();
+    const initialPointCount = activeStroke.points.length;
+
+    samples.forEach(sample => {
+
+        const point = getPoint(sample, rect);
+        const previous = activeStroke.points[
+            activeStroke.points.length - 1
+        ];
+
+        if (point.x === previous.x &&
+            point.y === previous.y &&
+            point.p === previous.p) return;
+
+        activeStroke.points.push(point);
+
+    });
+
+    if (activeStroke.points.length > initialPointCount) {
+        scheduleStrokeRender();
+    }
 
 }
 
@@ -711,6 +865,8 @@ canvas.addEventListener("pointerdown", (event) => {
 
         eraseStrokesAtPoint(getPoint(event));
 
+        redrawCanvas();
+
     } else {
 
         activeStroke = {
@@ -725,9 +881,11 @@ canvas.addEventListener("pointerdown", (event) => {
 
         };
 
-    }
+        renderedPointCount = 0;
+        drawStroke(activeStroke);
+        renderedPointCount = activeStroke.points.length;
 
-    redrawCanvas();
+    }
 
 });
 
@@ -736,7 +894,7 @@ canvas.addEventListener("pointerdown", (event) => {
 // 13. CONTINUE WRITING
 // =====================================
 
-canvas.addEventListener("pointermove", (event) => {
+function continueWriting(event) {
 
     if (activePointerId !== event.pointerId) return;
 
@@ -756,19 +914,20 @@ canvas.addEventListener("pointermove", (event) => {
 
     if (!activeStroke) return;
 
-    const events = event.getCoalescedEvents
-        ? event.getCoalescedEvents()
-        : [event];
+    appendPointerSamples(event);
 
-    (events.length ? events : [event]).forEach(pointerEvent => {
+}
 
-        activeStroke.points.push(getPoint(pointerEvent));
+canvas.addEventListener("pointermove", continueWriting);
 
+if ("onpointerrawupdate" in canvas) {
+    canvas.addEventListener("pointerrawupdate", event => {
+        if (event.pointerType === "pen" &&
+            activeGestureTool === "pen") {
+            continueWriting(event);
+        }
     });
-
-    redrawCanvas();
-
-});
+}
 
 
 // =====================================
@@ -814,8 +973,18 @@ function finishStroke(event, canceled = false) {
     if (!activeStroke) return;
 
     if (!canceled) {
-        activeStroke.points.push(getPoint(event));
+        const point = getPoint(event);
+        const previous =
+            activeStroke.points[activeStroke.points.length - 1];
+
+        if (point.x !== previous.x ||
+            point.y !== previous.y ||
+            point.p !== previous.p) {
+            activeStroke.points.push(point);
+        }
     }
+
+    flushStrokeRender();
 
     strokes.push(activeStroke);
 
@@ -828,13 +997,12 @@ function finishStroke(event, canceled = false) {
     });
 
     activeStroke = null;
+    renderedPointCount = 0;
 
     activePointerId = null;
     activeGestureTool = null;
 
     redoStack = [];
-
-    redrawCanvas();
 
     updateButtons();
 
