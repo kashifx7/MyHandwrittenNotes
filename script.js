@@ -7,6 +7,8 @@ const saveStatus = document.getElementById("saveStatus");
 const undoBtn = document.getElementById("undoBtn");
 const redoBtn = document.getElementById("redoBtn");
 const eraserBtn = document.getElementById("eraserBtn");
+const copyPageBtn = document.getElementById("copyPageBtn");
+const pasteImageBtn = document.getElementById("pasteImageBtn");
 
 const previousPageBtn =
     document.getElementById("previousPageBtn");
@@ -29,6 +31,7 @@ const PAGE_HEIGHT = 1414;
 let db;
 
 let pages = [];
+const imageCache = new Map();
 let currentIndex = 0;
 
 let strokes = [];
@@ -524,7 +527,49 @@ function resizeCanvas() {
 // 9. DRAW ONE STROKE
 // =====================================
 
+function getCachedImage(blob) {
+
+    let image = imageCache.get(blob);
+
+    if (image) return image;
+
+    image = new Image();
+    image.addEventListener("load", redrawCanvas, { once: true });
+    const objectUrl = URL.createObjectURL(blob);
+
+    image.addEventListener("load", () => {
+        URL.revokeObjectURL(objectUrl);
+    }, { once: true });
+    image.addEventListener("error", event => {
+        URL.revokeObjectURL(objectUrl);
+        const error = new Error("Unable to load an image in this note.");
+        console.error(error, event);
+        saveStatus.textContent = "Image load error";
+    }, { once: true });
+    imageCache.set(blob, image);
+    image.src = objectUrl;
+
+    return image;
+
+}
+
 function drawStroke(stroke) {
+
+    if (stroke.kind === "image") {
+        const image = getCachedImage(stroke.blob);
+
+        if (image.complete && image.naturalWidth > 0) {
+            ctx.drawImage(
+                image,
+                stroke.x,
+                stroke.y,
+                stroke.width,
+                stroke.height
+            );
+        }
+
+        return;
+    }
 
     drawStrokeSegments(stroke, 0);
 
@@ -760,6 +805,13 @@ function distanceToSegment(point, start, end) {
 }
 
 function strokeContainsPoint(stroke, point) {
+
+    if (stroke.kind === "image") {
+        return point.x >= stroke.x &&
+            point.x <= stroke.x + stroke.width &&
+            point.y >= stroke.y &&
+            point.y <= stroke.y + stroke.height;
+    }
 
     if (stroke.tool === "erase" ||
         !stroke.points ||
@@ -1074,7 +1126,254 @@ document.addEventListener("keydown", event => {
 
 
 // =====================================
-// 17. UNDO
+// 17. CLIPBOARD
+// =====================================
+
+const SUPPORTED_IMAGE_TYPES = new Set([
+    "image/png",
+    "image/jpeg",
+    "image/webp",
+    "image/gif",
+    "image/bmp"
+]);
+
+function isSupportedImageType(type) {
+    return SUPPORTED_IMAGE_TYPES.has(type.toLowerCase());
+}
+
+async function pasteImageBlob(blob) {
+
+    const image = getCachedImage(blob);
+    await waitForImage(image);
+
+    const scale = Math.min(
+        1,
+        PAGE_WIDTH * 0.8 / image.naturalWidth,
+        PAGE_HEIGHT * 0.8 / image.naturalHeight
+    );
+    const width = image.naturalWidth * scale;
+    const height = image.naturalHeight * scale;
+    const imageStroke = {
+        kind: "image",
+        blob,
+        x: (PAGE_WIDTH - width) / 2,
+        y: (PAGE_HEIGHT - height) / 2,
+        width,
+        height
+    };
+
+    strokes.push(imageStroke);
+    undoStack.push({
+        type: "add",
+        entries: [{
+            stroke: imageStroke,
+            index: strokes.length - 1
+        }]
+    });
+    redoStack = [];
+
+    redrawCanvas();
+    updateButtons();
+    scheduleSave();
+
+}
+
+async function readClipboardImage() {
+
+    if (!navigator.clipboard ||
+        typeof navigator.clipboard.read !== "function") {
+        throw new Error("Image clipboard access is not available.");
+    }
+
+    const items = await navigator.clipboard.read();
+
+    for (const item of items) {
+        const imageType = item.types.find(isSupportedImageType);
+
+        if (imageType) {
+            return item.getType(imageType);
+        }
+    }
+
+    return null;
+
+}
+
+function waitForImage(image) {
+
+    if (image.complete) {
+        return image.naturalWidth > 0
+            ? Promise.resolve(image)
+            : Promise.reject(new Error("A pasted image could not be loaded."));
+    }
+
+    return new Promise((resolve, reject) => {
+
+        image.addEventListener("load", () => resolve(image), {
+            once: true
+        });
+        image.addEventListener("error", () => reject(
+            new Error("A pasted image could not be loaded.")
+        ), {
+            once: true
+        });
+
+    });
+
+}
+
+async function copyPageToClipboard() {
+
+    try {
+
+        if (!navigator.clipboard ||
+            typeof navigator.clipboard.write !== "function" ||
+            typeof ClipboardItem === "undefined") {
+            throw new Error("Image clipboard access is not available.");
+        }
+
+        await Promise.all(
+            strokes
+                .filter(stroke => stroke.kind === "image")
+                .map(stroke => waitForImage(
+                    getCachedImage(stroke.blob)
+                ))
+        );
+
+        flushStrokeRender();
+        redrawCanvas();
+
+        const exportCanvas = document.createElement("canvas");
+        exportCanvas.width = PAGE_WIDTH;
+        exportCanvas.height = PAGE_HEIGHT;
+
+        const exportContext = exportCanvas.getContext("2d");
+
+        if (!exportContext) {
+            throw new Error("Unable to prepare the page image.");
+        }
+
+        const canvasStyle = getComputedStyle(canvas);
+        const rootStyle = getComputedStyle(document.documentElement);
+        const canvasRect = canvas.getBoundingClientRect();
+        const yScale = PAGE_HEIGHT / canvasRect.height;
+        const lineSpacing = 40 * yScale;
+        const lineThickness = yScale;
+
+        exportContext.fillStyle = canvasStyle.backgroundColor;
+        exportContext.fillRect(0, 0, PAGE_WIDTH, PAGE_HEIGHT);
+        exportContext.fillStyle =
+            rootStyle.getPropertyValue("--rule").trim();
+
+        for (let y = 39 * yScale; y < PAGE_HEIGHT; y += lineSpacing) {
+            exportContext.fillRect(
+                0,
+                y,
+                PAGE_WIDTH,
+                lineThickness
+            );
+        }
+
+        exportContext.drawImage(
+            canvas,
+            0,
+            0,
+            PAGE_WIDTH,
+            PAGE_HEIGHT
+        );
+
+        const blob = await new Promise((resolve, reject) => {
+            exportCanvas.toBlob(result => {
+                if (result) {
+                    resolve(result);
+                } else {
+                    reject(new Error("Unable to encode the page image."));
+                }
+            }, "image/png");
+        });
+
+        await navigator.clipboard.write([
+            new ClipboardItem({ "image/png": blob })
+        ]);
+
+        saveStatus.textContent = "Page image copied";
+
+    } catch (error) {
+        console.error("Unable to copy the page image.", error);
+        saveStatus.textContent = "Copy unavailable";
+    }
+
+}
+
+async function pasteImageFromClipboard() {
+
+    try {
+
+        const blob = await readClipboardImage();
+
+        if (!blob) {
+            saveStatus.textContent = "Clipboard has no image";
+            return;
+        }
+
+        await pasteImageBlob(blob);
+
+    } catch (error) {
+        console.error("Unable to paste a clipboard image.", error);
+        saveStatus.textContent = "Paste unavailable";
+    }
+
+}
+
+copyPageBtn.addEventListener("click", copyPageToClipboard);
+pasteImageBtn.addEventListener("click", pasteImageFromClipboard);
+
+document.addEventListener("keydown", event => {
+
+    if (!(event.ctrlKey || event.metaKey) ||
+        event.altKey ||
+        event.code !== "KeyC" ||
+        event.target instanceof HTMLInputElement ||
+        event.target instanceof HTMLTextAreaElement) return;
+
+    event.preventDefault();
+    copyPageToClipboard();
+
+});
+
+document.addEventListener("paste", event => {
+
+    const items = event.clipboardData
+        ? Array.from(event.clipboardData.items)
+        : [];
+    const imageItem = items.find(item =>
+        item.kind === "file" && isSupportedImageType(item.type)
+    );
+
+    if (!imageItem) {
+        saveStatus.textContent = "Clipboard has no image";
+        return;
+    }
+
+    const blob = imageItem.getAsFile();
+
+    if (!blob) {
+        saveStatus.textContent = "Paste unavailable";
+        return;
+    }
+
+    event.preventDefault();
+
+    pasteImageBlob(blob).catch(error => {
+        console.error("Unable to paste a clipboard image.", error);
+        saveStatus.textContent = "Paste unavailable";
+    });
+
+});
+
+
+// =====================================
+// 18. UNDO
 // =====================================
 
 undoBtn.addEventListener("click", () => {
@@ -1126,7 +1425,7 @@ undoBtn.addEventListener("click", () => {
 
 
 // =====================================
-// 18. REDO
+// 19. REDO
 // =====================================
 
 redoBtn.addEventListener("click", () => {
@@ -1178,7 +1477,7 @@ redoBtn.addEventListener("click", () => {
 
 
 // =====================================
-// 19. UPDATE BUTTONS
+// 20. UPDATE BUTTONS
 // =====================================
 
 function updateButtons() {
@@ -1191,7 +1490,7 @@ function updateButtons() {
 
 
 // =====================================
-// 20. AUTOMATIC LOCAL SAVING
+// 21. AUTOMATIC LOCAL SAVING
 // =====================================
 
 function scheduleSave() {
@@ -1235,7 +1534,7 @@ async function saveCurrentPage() {
 
 
 // =====================================
-// 21. ADD NEW PAGE
+// 22. ADD NEW PAGE
 // =====================================
 
 addPageBtn.addEventListener("click", async () => {
@@ -1268,7 +1567,7 @@ addPageBtn.addEventListener("click", async () => {
 
 
 // =====================================
-// 22. PREVIOUS PAGE
+// 23. PREVIOUS PAGE
 // =====================================
 
 previousPageBtn.addEventListener("click", async () => {
@@ -1285,7 +1584,7 @@ previousPageBtn.addEventListener("click", async () => {
 
 
 // =====================================
-// 23. NEXT PAGE
+// 24. NEXT PAGE
 // =====================================
 
 nextPageBtn.addEventListener("click", async () => {
@@ -1302,7 +1601,7 @@ nextPageBtn.addEventListener("click", async () => {
 
 
 // =====================================
-// 24. SAVE WHEN PAGE BECOMES HIDDEN
+// 25. SAVE WHEN PAGE BECOMES HIDDEN
 // =====================================
 
 document.addEventListener("visibilitychange", () => {
@@ -1323,14 +1622,14 @@ window.addEventListener("pagehide", () => {
 
 
 // =====================================
-// 25. HANDLE SCREEN RESIZING
+// 26. HANDLE SCREEN RESIZING
 // =====================================
 
 window.addEventListener("resize", resizeCanvas);
 
 
 // =====================================
-// 26. START APPLICATION
+// 27. START APPLICATION
 // =====================================
 
 initialize();

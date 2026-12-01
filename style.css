@@ -154,6 +154,10 @@ input:focus-visible {
     background: var(--panel-bg);
 }
 
+.clipboard-tools {
+    margin-left: auto;
+}
+
 .toolbar button,
 .footer button {
     min-height: 34px;
