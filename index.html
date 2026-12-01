@@ -4,11 +4,9 @@
 <head>
     <meta charset="UTF-8">
     <meta name="color-scheme" content="light dark">
-    <meta name="viewport"
-          content="width=device-width, initial-scale=1.0,
-                   maximum-scale=1.0, user-scalable=no">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
 
-    <title>Handwriting Notebook</title>
+    <title>Notes</title>
 
     <link rel="stylesheet" href="style.css">
 </head>
@@ -18,7 +16,7 @@
     <main class="app">
 
         <header class="header">
-            <h2>My Notebook</h2>
+            <h1>Notes</h1>
             <div class="header-actions">
                 <button id="themeBtn"
                         class="theme-btn"
@@ -29,7 +27,15 @@
                     <span class="theme-icon theme-icon-light" aria-hidden="true">☾</span>
                     <span class="theme-icon theme-icon-dark" aria-hidden="true">☀</span>
                 </button>
-                <span id="saveStatus">Loading...</span>
+                <button id="fullscreenBtn"
+                        class="icon-btn"
+                        type="button"
+                        aria-label="Enter full screen"
+                        aria-pressed="false"
+                        title="Enter full screen">
+                    <span aria-hidden="true">⛶</span>
+                </button>
+                <span id="saveStatus" role="status" aria-live="polite">Loading...</span>
             </div>
         </header>
 
@@ -37,11 +43,11 @@
 
             <div class="tool-group">
 
-                <button id="undoBtn" title="Undo" disabled>
+                <button id="undoBtn" type="button" aria-label="Undo" title="Undo" disabled>
                     ↶
                 </button>
 
-                <button id="redoBtn" title="Redo" disabled>
+                <button id="redoBtn" type="button" aria-label="Redo" title="Redo" disabled>
                     ↷
                 </button>
 
@@ -50,33 +56,45 @@
             <div class="tool-group colors">
 
                 <button class="color-btn selected"
+                        type="button"
                         data-color="#171717"
                         style="--pen-color:#171717"
+                        aria-label="Black ink"
                         title="Black"></button>
 
                 <button class="color-btn"
+                        type="button"
                         data-color="#2563EB"
                         style="--pen-color:#2563EB"
+                        aria-label="Blue ink"
                         title="Blue"></button>
 
                 <button class="color-btn"
+                        type="button"
                         data-color="#DC2626"
                         style="--pen-color:#DC2626"
+                        aria-label="Red ink"
                         title="Red"></button>
 
                 <button class="color-btn"
+                        type="button"
                         data-color="#16A34A"
                         style="--pen-color:#16A34A"
+                        aria-label="Green ink"
                         title="Green"></button>
 
                 <button class="color-btn"
+                        type="button"
                         data-color="#9333EA"
                         style="--pen-color:#9333EA"
+                        aria-label="Purple ink"
                         title="Purple"></button>
 
                 <button class="color-btn"
+                        type="button"
                         data-color="#F8FAFC"
                         style="--pen-color:#F8FAFC"
+                        aria-label="White ink"
                         title="White"></button>
 
             </div>
@@ -96,7 +114,7 @@
 
             <div class="tool-group">
 
-                <button id="eraserBtn" title="Eraser">
+                <button id="eraserBtn" type="button" title="Eraser">
                     Eraser
                 </button>
 
@@ -106,25 +124,26 @@
 
         <section class="paper-container">
 
-            <canvas id="writingCanvas"></canvas>
+            <canvas id="writingCanvas"
+                    aria-label="Lined writing page. Use a stylus or mouse to write."
+                    role="img"></canvas>
 
         </section>
 
         <footer class="footer">
 
-            <button id="previousPageBtn">Previous</button>
+            <button id="previousPageBtn" type="button">Previous</button>
 
             <span id="pageInfo">Page 1</span>
 
-            <button id="nextPageBtn">Next</button>
+            <button id="nextPageBtn" type="button">Next</button>
 
-            <button id="addPageBtn">+ New Page</button>
+            <button id="addPageBtn" type="button">+ New Page</button>
 
         </footer>
 
         <p class="hint">
-            Use your stylus or mouse to write.
-            Finger input is ignored.
+            Write with a stylus or mouse. Touch input is ignored.
         </p>
 
     </main>

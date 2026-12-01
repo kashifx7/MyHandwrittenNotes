@@ -47,8 +47,13 @@ let saveTimer = null;
 
 const themeMeta = document.querySelector('meta[name="color-scheme"]');
 const themeBtn = document.getElementById("themeBtn");
+const fullscreenBtn = document.getElementById("fullscreenBtn");
+const app = document.querySelector(".app");
 const pencilWidthInput = document.getElementById("pencilWidth");
 const pencilWidthValue = document.getElementById("pencilWidthValue");
+
+let activePointerId = null;
+let activeGestureTool = null;
 
 
 // =====================================
@@ -69,9 +74,7 @@ function getInitialTheme() {
         console.warn("Unable to read theme preference.", error);
     }
 
-    return window.matchMedia("(prefers-color-scheme: dark)").matches
-        ? "dark"
-        : "light";
+    return "dark";
 
 }
 
@@ -119,6 +122,39 @@ themeBtn.addEventListener("click", () => {
 });
 
 applyTheme(getInitialTheme(), false);
+
+function updateFullscreenButton() {
+
+    const isFullscreen = document.fullscreenElement === app;
+    const label = isFullscreen ? "Exit full screen" : "Enter full screen";
+
+    fullscreenBtn.setAttribute("aria-label", label);
+    fullscreenBtn.setAttribute("aria-pressed", String(isFullscreen));
+    fullscreenBtn.title = label;
+
+}
+
+fullscreenBtn.addEventListener("click", async () => {
+
+    try {
+        if (document.fullscreenElement === app) {
+            await document.exitFullscreen();
+        } else if (typeof app.requestFullscreen === "function") {
+            await app.requestFullscreen();
+        } else {
+            throw new Error("Full-screen mode is not supported.");
+        }
+    } catch (error) {
+        console.error("Unable to toggle full-screen mode.", error);
+        saveStatus.textContent = "Full screen unavailable";
+    }
+
+});
+
+document.addEventListener("fullscreenchange", () => {
+    updateFullscreenButton();
+    requestAnimationFrame(resizeCanvas);
+});
 
 function setSelectedColor(color) {
 
@@ -646,6 +682,8 @@ canvas.addEventListener("pointerdown", (event) => {
     // Ignore finger input.
     // Allow stylus and mouse.
 
+    if (activePointerId !== null) return;
+
     if (event.pointerType === "touch") return;
 
     if (event.pointerType !== "pen" &&
@@ -653,9 +691,19 @@ canvas.addEventListener("pointerdown", (event) => {
 
     event.preventDefault();
 
-    canvas.setPointerCapture(event.pointerId);
+    activePointerId = event.pointerId;
+    activeGestureTool = currentTool;
 
-    if (currentTool === "erase") {
+    try {
+        canvas.setPointerCapture(event.pointerId);
+    } catch (error) {
+        activePointerId = null;
+        activeGestureTool = null;
+        console.error("Unable to capture the writing pointer.", error);
+        return;
+    }
+
+    if (activeGestureTool === "erase") {
 
         eraserGestureActive = true;
 
@@ -690,11 +738,11 @@ canvas.addEventListener("pointerdown", (event) => {
 
 canvas.addEventListener("pointermove", (event) => {
 
-    if (!canvas.hasPointerCapture(event.pointerId)) return;
+    if (activePointerId !== event.pointerId) return;
 
     event.preventDefault();
 
-    if (currentTool === "erase") {
+    if (activeGestureTool === "erase") {
 
         if (!eraserGestureActive) return;
 
@@ -712,7 +760,7 @@ canvas.addEventListener("pointermove", (event) => {
         ? event.getCoalescedEvents()
         : [event];
 
-    events.forEach(pointerEvent => {
+    (events.length ? events : [event]).forEach(pointerEvent => {
 
         activeStroke.points.push(getPoint(pointerEvent));
 
@@ -727,9 +775,11 @@ canvas.addEventListener("pointermove", (event) => {
 // 14. FINISH WRITING
 // =====================================
 
-function finishStroke(event) {
+function finishStroke(event, canceled = false) {
 
-    if (currentTool === "erase") {
+    if (activePointerId !== event.pointerId) return;
+
+    if (activeGestureTool === "erase") {
 
         if (!eraserGestureActive) return;
 
@@ -750,6 +800,9 @@ function finishStroke(event) {
 
         erasedInGesture = [];
 
+        activePointerId = null;
+        activeGestureTool = null;
+
         redrawCanvas();
 
         updateButtons();
@@ -760,7 +813,9 @@ function finishStroke(event) {
 
     if (!activeStroke) return;
 
-    activeStroke.points.push(getPoint(event));
+    if (!canceled) {
+        activeStroke.points.push(getPoint(event));
+    }
 
     strokes.push(activeStroke);
 
@@ -774,6 +829,9 @@ function finishStroke(event) {
 
     activeStroke = null;
 
+    activePointerId = null;
+    activeGestureTool = null;
+
     redoStack = [];
 
     redrawCanvas();
@@ -784,9 +842,13 @@ function finishStroke(event) {
 
 }
 
-canvas.addEventListener("pointerup", finishStroke);
+canvas.addEventListener("pointerup", event => finishStroke(event));
 
-canvas.addEventListener("pointercancel", finishStroke);
+canvas.addEventListener("pointercancel", event => finishStroke(event, true));
+
+canvas.addEventListener("lostpointercapture", event => {
+    finishStroke(event, true);
+});
 
 
 // =====================================
