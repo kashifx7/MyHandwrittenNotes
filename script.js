@@ -26,13 +26,24 @@ const DB_NAME = "HandwritingNotebook";
 const STORE_NAME = "pages";
 
 const PAGE_WIDTH = 1000;
-const PAGE_HEIGHT = 1414;
+const MIN_PAGE_HEIGHT = 1414;
+const PAGE_GROW_STEP = 600;
+const PAGE_WRITE_TRIGGER_MARGIN = 220;
+const PASTE_MARGIN_X = 40;
+const PASTE_TOP_MARGIN = 40;
+const PASTE_GAP = 32;
+const PASTE_BOTTOM_PADDING = 280;
+const PASTE_TEXT_FONT_SIZE = 24;
+const PASTE_TEXT_LINE_HEIGHT = 36;
+const MAX_CANVAS_DIMENSION = 16384;
+const MAX_CANVAS_AREA = 16777216;
 
 let db;
 
 let pages = [];
 const imageCache = new Map();
 let currentIndex = 0;
+let pageHeight = MIN_PAGE_HEIGHT;
 
 let strokes = [];
 let redoStack = [];
@@ -186,6 +197,10 @@ function applyTheme(theme, persist = true) {
             console.warn("Unable to save theme preference.", error);
         }
 
+    }
+
+    if (canvas.width > 0 && canvas.height > 0) {
+        redrawCanvas();
     }
 
 }
@@ -399,6 +414,7 @@ function createPage() {
     return {
         id: crypto.randomUUID(),
         pageNumber: nextNumber,
+        height: MIN_PAGE_HEIGHT,
         strokes: [],
         updatedAt: new Date().toISOString()
     };
@@ -455,24 +471,144 @@ async function initialize() {
 // 6. OPEN CURRENT PAGE
 // =====================================
 
+function getStrokeBottomY(stroke) {
+
+    if (!stroke) return 0;
+
+    if (stroke.kind === "image" || stroke.kind === "text") {
+        return (stroke.y || 0) + (stroke.height || 0);
+    }
+
+    if (!stroke.points || stroke.points.length === 0) return 0;
+
+    let maxY = 0;
+
+    for (let i = 0; i < stroke.points.length; i++) {
+        if (stroke.points[i].y > maxY) {
+            maxY = stroke.points[i].y;
+        }
+    }
+
+    return maxY;
+
+}
+
+function getContentBottomY(strokeList = strokes) {
+
+    let maxY = 0;
+
+    for (let i = 0; i < strokeList.length; i++) {
+        const bottom = getStrokeBottomY(strokeList[i]);
+        if (bottom > maxY) {
+            maxY = bottom;
+        }
+    }
+
+    return maxY;
+
+}
+
+function getRequiredPageHeight(strokeList, savedHeight) {
+
+    const contentBottom = getContentBottomY(strokeList);
+    const baseHeight = Number.isFinite(savedHeight)
+        ? savedHeight
+        : MIN_PAGE_HEIGHT;
+    const minForContent = contentBottom > 0
+        ? Math.ceil(contentBottom + PASTE_BOTTOM_PADDING)
+        : MIN_PAGE_HEIGHT;
+
+    return Math.max(MIN_PAGE_HEIGHT, Math.ceil(baseHeight), minForContent);
+
+}
+
+function syncCanvasAspectRatio() {
+
+    canvas.style.aspectRatio = `${PAGE_WIDTH} / ${pageHeight}`;
+
+}
+
+function ensurePageHeight(minRequiredHeight) {
+
+    const targetHeight = Math.max(MIN_PAGE_HEIGHT, Math.ceil(minRequiredHeight));
+
+    if (targetHeight <= pageHeight) return false;
+
+    pageHeight = targetHeight;
+
+    if (pages[currentIndex]) {
+        pages[currentIndex].height = pageHeight;
+    }
+
+    syncCanvasAspectRatio();
+    resizeCanvas();
+
+    return true;
+
+}
+
+function scrollCanvasYIntoView(canvasY) {
+
+    const rect = canvas.getBoundingClientRect();
+
+    if (!rect.height || !pageHeight) return;
+
+    const targetScreenY = rect.top + (canvasY / pageHeight) * rect.height;
+
+    if (document.fullscreenElement === app) {
+        const container = canvas.parentElement;
+
+        if (container) {
+            const containerRect = container.getBoundingClientRect();
+            const relativeBottom = targetScreenY - containerRect.top + container.scrollTop;
+            const targetScrollTop = Math.max(0, relativeBottom - container.clientHeight + 48);
+
+            if (targetScrollTop > container.scrollTop) {
+                container.scrollTo({
+                    top: targetScrollTop,
+                    behavior: "smooth"
+                });
+            }
+        }
+
+        return;
+    }
+
+    if (targetScreenY > window.innerHeight - 40) {
+        const targetScrollY = Math.max(
+            0,
+            window.scrollY + targetScreenY - window.innerHeight + 80
+        );
+
+        window.scrollTo({
+            top: targetScrollY,
+            behavior: "smooth"
+        });
+    }
+
+}
+
 function openCurrentPage() {
 
     const page = pages[currentIndex];
 
     strokes = page.strokes || [];
 
+    pageHeight = getRequiredPageHeight(strokes, page.height);
+    page.height = pageHeight;
+
     redoStack = [];
     undoStack = [];
 
     activeStroke = null;
+
+    syncCanvasAspectRatio();
 
     updatePageInfo();
 
     updateButtons();
 
     resizeCanvas();
-
-    redrawCanvas();
 
 }
 
@@ -503,17 +639,28 @@ function resizeCanvas() {
 
     if (!rect.width || !rect.height) return;
 
-    const dpr = Math.min(window.devicePixelRatio || 1, 3);
+    const baseDpr = Math.min(window.devicePixelRatio || 1, 3);
+    const maxDprByDim = Math.min(
+        MAX_CANVAS_DIMENSION / rect.width,
+        MAX_CANVAS_DIMENSION / rect.height
+    );
+    const maxDprByArea = Math.sqrt(
+        MAX_CANVAS_AREA / (rect.width * rect.height)
+    );
+    const dpr = Math.max(
+        0.5,
+        Math.min(baseDpr, maxDprByDim, maxDprByArea)
+    );
 
-    canvas.width = Math.round(rect.width * dpr);
+    canvas.width = Math.max(1, Math.round(rect.width * dpr));
 
-    canvas.height = Math.round(rect.height * dpr);
+    canvas.height = Math.max(1, Math.round(rect.height * dpr));
 
     ctx.setTransform(
         canvas.width / PAGE_WIDTH,
         0,
         0,
-        canvas.height / PAGE_HEIGHT,
+        canvas.height / pageHeight,
         0,
         0
     );
@@ -553,6 +700,34 @@ function getCachedImage(blob) {
 
 }
 
+function drawTextBlock(stroke) {
+
+    const lines = Array.isArray(stroke.lines)
+        ? stroke.lines
+        : String(stroke.text || "").split("\n");
+    const fontSize = stroke.fontSize || PASTE_TEXT_FONT_SIZE;
+    const lineHeight = stroke.lineHeight || PASTE_TEXT_LINE_HEIGHT;
+    const textColor = stroke.color ||
+        getComputedStyle(document.documentElement)
+            .getPropertyValue("--text")
+            .trim() ||
+        "#171717";
+
+    ctx.save();
+    ctx.fillStyle = textColor;
+    ctx.font = `400 ${fontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
+    ctx.textBaseline = "top";
+
+    lines.forEach((line, index) => {
+        if (line) {
+            ctx.fillText(line, stroke.x, stroke.y + index * lineHeight);
+        }
+    });
+
+    ctx.restore();
+
+}
+
 function drawStroke(stroke) {
 
     if (stroke.kind === "image") {
@@ -568,6 +743,11 @@ function drawStroke(stroke) {
             );
         }
 
+        return;
+    }
+
+    if (stroke.kind === "text") {
+        drawTextBlock(stroke);
         return;
     }
 
@@ -701,7 +881,7 @@ function redrawCanvas() {
         0,
         0,
         PAGE_WIDTH,
-        PAGE_HEIGHT
+        pageHeight
     );
 
     strokes.forEach(drawStroke);
@@ -730,7 +910,7 @@ function getPoint(event, rect = canvas.getBoundingClientRect()) {
             * PAGE_WIDTH / rect.width,
 
         y: (event.clientY - rect.top)
-            * PAGE_HEIGHT / rect.height,
+            * pageHeight / rect.height,
 
         p: event.pointerType === "pen"
             ? (event.pressure > 0 ? event.pressure : 0.5)
@@ -806,11 +986,8 @@ function distanceToSegment(point, start, end) {
 
 function strokeContainsPoint(stroke, point) {
 
-    if (stroke.kind === "image") {
-        return point.x >= stroke.x &&
-            point.x <= stroke.x + stroke.width &&
-            point.y >= stroke.y &&
-            point.y <= stroke.y + stroke.height;
+    if (stroke.kind === "image" || stroke.kind === "text") {
+        return false;
     }
 
     if (stroke.tool === "erase" ||
@@ -886,6 +1063,22 @@ function eraseStrokesAtPoint(point) {
 // =====================================
 // 12. START WRITING
 // =====================================
+
+// Prevent stylus touch scrolling on iPadOS while keeping finger pan-y scrolling
+function preventStylusScroll(event) {
+
+    const hasStylusTouch = Array.from(event.touches || []).some(
+        touch => touch.touchType === "stylus"
+    );
+
+    if (hasStylusTouch || activePointerId !== null) {
+        event.preventDefault();
+    }
+
+}
+
+canvas.addEventListener("touchstart", preventStylusScroll, { passive: false });
+canvas.addEventListener("touchmove", preventStylusScroll, { passive: false });
 
 canvas.addEventListener("pointerdown", (event) => {
 
@@ -1042,12 +1235,14 @@ function finishStroke(event, canceled = false) {
 
     flushStrokeRender();
 
-    strokes.push(activeStroke);
+    const finishedStroke = activeStroke;
+
+    strokes.push(finishedStroke);
 
     undoStack.push({
         type: "add",
         entries: [{
-            stroke: activeStroke,
+            stroke: finishedStroke,
             index: strokes.length - 1
         }]
     });
@@ -1059,6 +1254,17 @@ function finishStroke(event, canceled = false) {
     activeGestureTool = null;
 
     redoStack = [];
+
+    const strokeBottom = getStrokeBottomY(finishedStroke);
+
+    if (strokeBottom > pageHeight - PAGE_WRITE_TRIGGER_MARGIN) {
+        ensurePageHeight(
+            Math.max(
+                pageHeight + PAGE_GROW_STEP,
+                strokeBottom + PASTE_BOTTOM_PADDING
+            )
+        );
+    }
 
     updateButtons();
 
@@ -1141,61 +1347,229 @@ function isSupportedImageType(type) {
     return SUPPORTED_IMAGE_TYPES.has(type.toLowerCase());
 }
 
-async function pasteImageBlob(blob) {
+function getNextPasteY() {
 
-    const image = getCachedImage(blob);
-    await waitForImage(image);
+    const bottomY = getContentBottomY();
 
-    const scale = Math.min(
-        1,
-        PAGE_WIDTH * 0.8 / image.naturalWidth,
-        PAGE_HEIGHT * 0.8 / image.naturalHeight
+    return bottomY > 0
+        ? Math.ceil(bottomY + PASTE_GAP)
+        : PASTE_TOP_MARGIN;
+
+}
+
+function wrapTextToLines(rawText, maxWidth, fontSize) {
+
+    const normalized = rawText.replace(/\r\n?/g, "\n").trim();
+
+    if (!normalized) return [];
+
+    const paragraphs = normalized.split("\n");
+    const lines = [];
+
+    ctx.save();
+    ctx.font = `400 ${fontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
+
+    paragraphs.forEach(paragraph => {
+
+        if (!paragraph.trim()) {
+            lines.push("");
+            return;
+        }
+
+        const words = paragraph.split(/(\s+)/);
+        let currentLine = "";
+
+        words.forEach(token => {
+
+            if (!token) return;
+
+            const candidate = currentLine + token;
+
+            if (!currentLine || ctx.measureText(candidate).width <= maxWidth) {
+                currentLine = candidate;
+                return;
+            }
+
+            if (currentLine.trim()) {
+                lines.push(currentLine.trimEnd());
+                currentLine = token.trimStart();
+            }
+
+            while (currentLine && ctx.measureText(currentLine).width > maxWidth) {
+                let splitIndex = currentLine.length - 1;
+
+                while (splitIndex > 1 &&
+                    ctx.measureText(currentLine.slice(0, splitIndex)).width > maxWidth) {
+                    splitIndex--;
+                }
+
+                lines.push(currentLine.slice(0, splitIndex));
+                currentLine = currentLine.slice(splitIndex);
+            }
+
+        });
+
+        if (currentLine.trim()) {
+            lines.push(currentLine.trimEnd());
+        }
+
+    });
+
+    ctx.restore();
+
+    return lines;
+
+}
+
+async function pasteImageBlobs(blobs) {
+
+    if (!blobs || blobs.length === 0) return;
+
+    const maxWidth = PAGE_WIDTH - PASTE_MARGIN_X * 2;
+    let nextY = getNextPasteY();
+    const addedEntries = [];
+
+    for (const blob of blobs) {
+        const image = getCachedImage(blob);
+        await waitForImage(image);
+
+        const scale = Math.min(1, maxWidth / image.naturalWidth);
+        const width = Math.round(image.naturalWidth * scale);
+        const height = Math.round(image.naturalHeight * scale);
+        const imageStroke = {
+            kind: "image",
+            blob,
+            x: Math.round((PAGE_WIDTH - width) / 2),
+            y: nextY,
+            width,
+            height
+        };
+
+        strokes.push(imageStroke);
+        addedEntries.push({
+            stroke: imageStroke,
+            index: strokes.length - 1
+        });
+
+        nextY += height + PASTE_GAP;
+    }
+
+    if (addedEntries.length === 0) return;
+
+    undoStack.push({
+        type: "add",
+        entries: addedEntries
+    });
+    redoStack = [];
+
+    const lastStroke = addedEntries[addedEntries.length - 1].stroke;
+    const lastBottom = lastStroke.y + lastStroke.height;
+    const grew = ensurePageHeight(lastBottom + PASTE_BOTTOM_PADDING);
+
+    if (!grew) {
+        redrawCanvas();
+    }
+
+    updateButtons();
+    scheduleSave();
+    requestAnimationFrame(() => scrollCanvasYIntoView(lastBottom));
+    saveStatus.textContent = addedEntries.length > 1
+        ? `Pasted ${addedEntries.length} images`
+        : "Image pasted";
+
+}
+
+function pasteTextContent(rawText) {
+
+    const maxWidth = PAGE_WIDTH - PASTE_MARGIN_X * 2;
+    const lines = wrapTextToLines(rawText, maxWidth, PASTE_TEXT_FONT_SIZE);
+
+    if (lines.length === 0) {
+        saveStatus.textContent = "Clipboard is empty";
+        return;
+    }
+
+    const y = getNextPasteY();
+    const height = Math.max(
+        PASTE_TEXT_LINE_HEIGHT,
+        lines.length * PASTE_TEXT_LINE_HEIGHT
     );
-    const width = image.naturalWidth * scale;
-    const height = image.naturalHeight * scale;
-    const imageStroke = {
-        kind: "image",
-        blob,
-        x: (PAGE_WIDTH - width) / 2,
-        y: (PAGE_HEIGHT - height) / 2,
-        width,
-        height
+    const textStroke = {
+        kind: "text",
+        text: rawText.replace(/\r\n?/g, "\n").trim(),
+        lines,
+        x: PASTE_MARGIN_X,
+        y,
+        width: maxWidth,
+        height,
+        fontSize: PASTE_TEXT_FONT_SIZE,
+        lineHeight: PASTE_TEXT_LINE_HEIGHT
     };
 
-    strokes.push(imageStroke);
+    strokes.push(textStroke);
     undoStack.push({
         type: "add",
         entries: [{
-            stroke: imageStroke,
+            stroke: textStroke,
             index: strokes.length - 1
         }]
     });
     redoStack = [];
 
-    redrawCanvas();
+    const textBottom = textStroke.y + textStroke.height;
+    const grew = ensurePageHeight(textBottom + PASTE_BOTTOM_PADDING);
+
+    if (!grew) {
+        redrawCanvas();
+    }
+
     updateButtons();
     scheduleSave();
+    requestAnimationFrame(() => scrollCanvasYIntoView(textBottom));
+    saveStatus.textContent = "Text pasted";
 
 }
 
-async function readClipboardImage() {
+async function readClipboardContent() {
 
-    if (!navigator.clipboard ||
-        typeof navigator.clipboard.read !== "function") {
-        throw new Error("Image clipboard access is not available.");
-    }
+    if (navigator.clipboard && typeof navigator.clipboard.read === "function") {
+        const items = await navigator.clipboard.read();
+        const imageBlobs = [];
+        let plainText = "";
 
-    const items = await navigator.clipboard.read();
+        for (const item of items) {
+            const imageType = item.types.find(isSupportedImageType);
 
-    for (const item of items) {
-        const imageType = item.types.find(isSupportedImageType);
-
-        if (imageType) {
-            return item.getType(imageType);
+            if (imageType) {
+                imageBlobs.push(await item.getType(imageType));
+            } else if (!plainText && item.types.includes("text/plain")) {
+                const textBlob = await item.getType("text/plain");
+                plainText = await textBlob.text();
+            }
         }
+
+        if (imageBlobs.length > 0) {
+            return { type: "images", blobs: imageBlobs };
+        }
+
+        if (plainText.trim()) {
+            return { type: "text", text: plainText };
+        }
+
+        return null;
     }
 
-    return null;
+    if (navigator.clipboard && typeof navigator.clipboard.readText === "function") {
+        const plainText = await navigator.clipboard.readText();
+
+        if (plainText.trim()) {
+            return { type: "text", text: plainText };
+        }
+
+        return null;
+    }
+
+    throw new Error("Clipboard access is not available.");
 
 }
 
@@ -1243,9 +1617,17 @@ async function copyPageToClipboard() {
         flushStrokeRender();
         redrawCanvas();
 
+        const exportScale = Math.min(
+            1,
+            MAX_CANVAS_DIMENSION / pageHeight,
+            Math.sqrt(MAX_CANVAS_AREA / (PAGE_WIDTH * pageHeight))
+        );
+        const exportWidth = Math.max(1, Math.round(PAGE_WIDTH * exportScale));
+        const exportHeight = Math.max(1, Math.round(pageHeight * exportScale));
+
         const exportCanvas = document.createElement("canvas");
-        exportCanvas.width = PAGE_WIDTH;
-        exportCanvas.height = PAGE_HEIGHT;
+        exportCanvas.width = exportWidth;
+        exportCanvas.height = exportHeight;
 
         const exportContext = exportCanvas.getContext("2d");
 
@@ -1256,20 +1638,22 @@ async function copyPageToClipboard() {
         const canvasStyle = getComputedStyle(canvas);
         const rootStyle = getComputedStyle(document.documentElement);
         const canvasRect = canvas.getBoundingClientRect();
-        const yScale = PAGE_HEIGHT / canvasRect.height;
+        const yScale = canvasRect.height > 0
+            ? exportHeight / canvasRect.height
+            : exportScale;
         const lineSpacing = 40 * yScale;
-        const lineThickness = yScale;
+        const lineThickness = Math.max(1, yScale);
 
         exportContext.fillStyle = canvasStyle.backgroundColor;
-        exportContext.fillRect(0, 0, PAGE_WIDTH, PAGE_HEIGHT);
+        exportContext.fillRect(0, 0, exportWidth, exportHeight);
         exportContext.fillStyle =
             rootStyle.getPropertyValue("--rule").trim();
 
-        for (let y = 39 * yScale; y < PAGE_HEIGHT; y += lineSpacing) {
+        for (let y = 39 * yScale; y < exportHeight; y += lineSpacing) {
             exportContext.fillRect(
                 0,
                 y,
-                PAGE_WIDTH,
+                exportWidth,
                 lineThickness
             );
         }
@@ -1278,8 +1662,8 @@ async function copyPageToClipboard() {
             canvas,
             0,
             0,
-            PAGE_WIDTH,
-            PAGE_HEIGHT
+            exportWidth,
+            exportHeight
         );
 
         const blob = await new Promise((resolve, reject) => {
@@ -1309,17 +1693,21 @@ async function pasteImageFromClipboard() {
 
     try {
 
-        const blob = await readClipboardImage();
+        const content = await readClipboardContent();
 
-        if (!blob) {
-            saveStatus.textContent = "Clipboard has no image";
+        if (!content) {
+            saveStatus.textContent = "Clipboard is empty";
             return;
         }
 
-        await pasteImageBlob(blob);
+        if (content.type === "images") {
+            await pasteImageBlobs(content.blobs);
+        } else if (content.type === "text") {
+            pasteTextContent(content.text);
+        }
 
     } catch (error) {
-        console.error("Unable to paste a clipboard image.", error);
+        console.error("Unable to paste from the clipboard.", error);
         saveStatus.textContent = "Paste unavailable";
     }
 
@@ -1343,31 +1731,39 @@ document.addEventListener("keydown", event => {
 
 document.addEventListener("paste", event => {
 
+    if (event.target instanceof HTMLInputElement ||
+        event.target instanceof HTMLTextAreaElement) return;
+
     const items = event.clipboardData
         ? Array.from(event.clipboardData.items)
         : [];
-    const imageItem = items.find(item =>
-        item.kind === "file" && isSupportedImageType(item.type)
-    );
+    const imageBlobs = items
+        .filter(item => item.kind === "file" && isSupportedImageType(item.type))
+        .map(item => item.getAsFile())
+        .filter(Boolean);
 
-    if (!imageItem) {
-        saveStatus.textContent = "Clipboard has no image";
+    if (imageBlobs.length > 0) {
+        event.preventDefault();
+
+        pasteImageBlobs(imageBlobs).catch(error => {
+            console.error("Unable to paste a clipboard image.", error);
+            saveStatus.textContent = "Paste unavailable";
+        });
+
         return;
     }
 
-    const blob = imageItem.getAsFile();
+    const plainText = event.clipboardData
+        ? event.clipboardData.getData("text/plain")
+        : "";
 
-    if (!blob) {
-        saveStatus.textContent = "Paste unavailable";
+    if (plainText && plainText.trim()) {
+        event.preventDefault();
+        pasteTextContent(plainText);
         return;
     }
 
-    event.preventDefault();
-
-    pasteImageBlob(blob).catch(error => {
-        console.error("Unable to paste a clipboard image.", error);
-        saveStatus.textContent = "Paste unavailable";
-    });
+    saveStatus.textContent = "Clipboard is empty";
 
 });
 
@@ -1415,7 +1811,20 @@ undoBtn.addEventListener("click", () => {
 
     redoStack.push(action);
 
-    redrawCanvas();
+    const nextHeight = getRequiredPageHeight(strokes, MIN_PAGE_HEIGHT);
+
+    if (nextHeight !== pageHeight) {
+        pageHeight = nextHeight;
+
+        if (pages[currentIndex]) {
+            pages[currentIndex].height = pageHeight;
+        }
+
+        syncCanvasAspectRatio();
+        resizeCanvas();
+    } else {
+        redrawCanvas();
+    }
 
     updateButtons();
 
@@ -1467,7 +1876,20 @@ redoBtn.addEventListener("click", () => {
 
     }
 
-    redrawCanvas();
+    const nextHeight = getRequiredPageHeight(strokes, MIN_PAGE_HEIGHT);
+
+    if (nextHeight !== pageHeight) {
+        pageHeight = nextHeight;
+
+        if (pages[currentIndex]) {
+            pages[currentIndex].height = pageHeight;
+        }
+
+        syncCanvasAspectRatio();
+        resizeCanvas();
+    } else {
+        redrawCanvas();
+    }
 
     updateButtons();
 
@@ -1513,6 +1935,7 @@ async function saveCurrentPage() {
     const page = pages[currentIndex];
 
     page.strokes = strokes;
+    page.height = pageHeight;
 
     page.updatedAt = new Date().toISOString();
 
